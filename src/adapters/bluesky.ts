@@ -3,6 +3,7 @@ import path from "node:path";
 import type { SourceMedia } from "../types.js";
 import { fetchWithTimeout, readJsonResponse } from "../util/http.js";
 import { resolveSecret } from "../util/secrets.js";
+import { detectFacets, parseLinkMetadata, toRecordFacets, type RecordFacet } from "./bluesky-rich-text.js";
 import {
   dryRunResult,
   getReferencedMedia,
@@ -109,13 +110,86 @@ async function uploadBlob({
   return result.blob;
 }
 
+const LINK_CARD_TIMEOUT_MS = 10_000;
+const MAX_THUMB_BYTES = 1_000_000;
+const LINK_CARD_HEADERS = { "user-agent": "Mozilla/5.0 (compatible; usp)", accept: "text/html,application/xhtml+xml" };
+
+async function resolveHandleDid(pdsUrl: string, accessJwt: string, handle: string) {
+  try {
+    const response = await fetchWithTimeout(
+      `${pdsUrl}/xrpc/com.atproto.identity.resolveHandle?handle=${encodeURIComponent(handle)}`,
+      { headers: { authorization: `Bearer ${accessJwt}` } }
+    );
+    const { ok, data } = await readJsonResponse<{ did?: string }>(response);
+    return ok ? data?.did : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function uploadThumb(pdsUrl: string, accessJwt: string, imageUrl: string) {
+  try {
+    const response = await fetchWithTimeout(imageUrl, {}, { timeoutMs: LINK_CARD_TIMEOUT_MS });
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!response.ok || !contentType.startsWith("image/")) {
+      return undefined;
+    }
+    const data = new Uint8Array(await response.arrayBuffer());
+    if (data.byteLength > MAX_THUMB_BYTES) {
+      return undefined;
+    }
+    const result = await callBluesky<BlueskyBlobResponse>({
+      pdsUrl,
+      method: "com.atproto.repo.uploadBlob",
+      accessJwt,
+      contentType,
+      body: data,
+    });
+    return result.blob;
+  } catch {
+    return undefined;
+  }
+}
+
+async function buildLinkCard(pdsUrl: string, accessJwt: string, uri: string) {
+  try {
+    const response = await fetchWithTimeout(uri, { headers: LINK_CARD_HEADERS }, { timeoutMs: LINK_CARD_TIMEOUT_MS });
+    if (!response.ok || !(response.headers.get("content-type") ?? "").includes("html")) {
+      return undefined;
+    }
+    const metadata = parseLinkMetadata(await response.text(), response.url || uri);
+    const thumb = metadata.imageUrl ? await uploadThumb(pdsUrl, accessJwt, metadata.imageUrl) : undefined;
+    if (!metadata.title && !thumb) {
+      return undefined;
+    }
+    return {
+      $type: "app.bsky.embed.external",
+      external: { uri, title: metadata.title, description: metadata.description, ...(thumb ? { thumb } : {}) },
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+function imagesEmbed(blobs: Array<{ alt: string; blob: unknown }>) {
+  return {
+    $type: "app.bsky.embed.images",
+    images: blobs.map((item) => ({
+      alt: item.alt,
+      image: item.blob,
+    })),
+  };
+}
+
 function makeRecord({
   text,
-  blobs,
+  facets,
+  embed,
   reply,
 }: {
   text: string;
-  blobs: Array<{ alt: string; blob: unknown }>;
+  facets: RecordFacet[];
+  embed?: Record<string, unknown>;
   reply?: { root: BlueskyPostRef; parent: BlueskyPostRef };
 }) {
   const record: Record<string, unknown> = {
@@ -123,14 +197,11 @@ function makeRecord({
     text,
     createdAt: new Date().toISOString(),
   };
-  if (blobs.length > 0) {
-    record.embed = {
-      $type: "app.bsky.embed.images",
-      images: blobs.map((item) => ({
-        alt: item.alt,
-        image: item.blob,
-      })),
-    };
+  if (facets.length > 0) {
+    record.facets = facets;
+  }
+  if (embed) {
+    record.embed = embed;
   }
   if (reply) {
     record.reply = reply;
@@ -156,6 +227,7 @@ export async function publishToBluesky(context: PublishContext) {
   const handleOrDid = (session.handle || identifier).replace(/^@/, "");
   let root: BlueskyPostRef | undefined;
   let parent: BlueskyPostRef | undefined;
+  const didByHandle = new Map<string, string>();
 
   const posts = await publishThread(context.plan.units, async (unit) => {
     const media = getReferencedMedia(context.media, unit.mediaRefs);
@@ -170,6 +242,23 @@ export async function publishToBluesky(context: PublishContext) {
       }))
     );
 
+    const detectedFacets = detectFacets(unit.text);
+    for (const facet of detectedFacets) {
+      if (facet.kind === "mention" && !didByHandle.has(facet.handle)) {
+        const did = await resolveHandleDid(pdsUrl, session.accessJwt, facet.handle);
+        if (did) {
+          didByHandle.set(facet.handle, did);
+        }
+      }
+    }
+    const firstLink = detectedFacets.find((facet) => facet.kind === "link");
+    const embed =
+      blobs.length > 0
+        ? imagesEmbed(blobs)
+        : firstLink?.kind === "link"
+          ? await buildLinkCard(pdsUrl, session.accessJwt, firstLink.uri)
+          : undefined;
+
     const response = await callBluesky<BlueskyRecordResponse>({
       pdsUrl,
       method: "com.atproto.repo.createRecord",
@@ -179,7 +268,8 @@ export async function publishToBluesky(context: PublishContext) {
         collection: "app.bsky.feed.post",
         record: makeRecord({
           text: unit.text,
-          blobs,
+          facets: toRecordFacets(detectedFacets, didByHandle),
+          embed,
           reply: root && parent ? { root, parent } : undefined,
         }),
       },
